@@ -1,28 +1,32 @@
 name: "Goldset AI Eval Gate"
 author: "Lakshyaraj Singh Rao"
-description: "Run AI evals in CI: golden datasets, LLM-as-judge, structural assertions. PR delta comment, blocks merge on regression."
+description: "Run AI evals in CI: golden datasets, LLM-as-judge, structural assertions. PR delta comment; fails the check on regression."
 
 inputs:
   eval-dir:
-    description: "Directory containing *.eval.ts files"
+    description: "Directory containing *.eval.ts files. The step fails if it holds none."
     required: false
     default: "evals"
   judge-provider:
-    description: "Provider for LLM judge (openai | anthropic | none). When set, the matching API key already on the runner env is exposed to your eval as GOLDSET_JUDGE_PROVIDER."
+    description: "Provider for LLM judge (openai | anthropic | none). When set, that provider's API key is forwarded from the runner env under its own name and GOLDSET_JUDGE_PROVIDER carries the provider name."
     required: false
     default: "none"
-  fail-on-regression:
-    description: "Fail the action if any eval regresses vs the base branch's results"
-    required: false
-    default: "true"
   comment-on-pr:
     description: "Post (or update) a results + delta comment on the pull request"
     required: false
     default: "true"
   github-token:
-    description: "Token used to post the PR comment (falls back to GITHUB_TOKEN env)"
+    description: "Token used to post the PR comment (this input wins over the GITHUB_TOKEN env var)"
     required: false
     default: ${{ github.token }}
+  timeout-ms:
+    description: "Per-eval wall-clock limit in milliseconds. 0 disables the limit."
+    required: false
+    default: "0"
+  pass-env:
+    description: "Comma/space-separated env var names to forward into each eval process, on top of the built-in allowlist."
+    required: false
+    default: ""
 
 outputs:
   results-path:

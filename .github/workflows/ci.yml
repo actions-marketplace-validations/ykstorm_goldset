@@ -9,6 +9,9 @@ on:
   schedule:
     - cron: '0 6 * * 1' # Mondays 06:00 UTC — catch dep-bump regressions
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -24,8 +27,8 @@ jobs:
       matrix:
         node: [20, 22]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
           cache: 'npm'
@@ -46,10 +49,25 @@ jobs:
       - run: npm run build
 
       - if: matrix.node == 20
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
+
+  # Fails if the committed dist/ is not what `npm run build` produces.
+  dist-check:
+    name: Committed dist/ is up to date
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: '20', cache: 'npm' }
+      - run: npm ci
+      - run: npm run build
+      - name: Verify dist/ matches the build
+        run: git diff --exit-code -- dist/
 
   # Dogfood — runs the built Goldset Action against Goldset's own evals/ suite
   # on a fresh checkout. If Goldset can't pass its own evals, this fails.
@@ -62,8 +80,8 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: '20', cache: 'npm' }
       - run: npm ci
       - run: npm run build
@@ -72,7 +90,6 @@ jobs:
         with:
           eval-dir: evals
           judge-provider: none
-          fail-on-regression: true
           comment-on-pr: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -82,18 +99,32 @@ jobs:
     name: Publish to npm
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    needs: [test, dogfood]
+    needs: [test, dist-check, dogfood]
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '20'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
       - run: npm ci
       - run: npm run build
+      - name: Tag must match package.json
+        # A v* tag without a version bump would fail at publish with a
+        # confusing error; say so first. This job runs for every v* tag, so a
+        # major tag such as v1 fails here too; push only full version tags.
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(node -p "require('./package.json').version")
+          if [ "$tag" != "$version" ]; then
+            echo "tag v$tag does not match package.json version $version" >&2
+            exit 1
+          fi
+      # Trusted publishing needs npm 11.5.1 or newer; the npm bundled with Node 22 is older.
+      # Pinned to the 11.x line so a new major npm cannot change the release job unannounced.
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@^11.5.1
+      # npm authenticates with the OIDC token, so no NODE_AUTH_TOKEN is set.
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -1,29 +1,28 @@
 # Goldset API Reference
 
-## Installation
-
 ```ts
-import { goldenDataset, llmJudge, structural } from '@ykstormsorg/goldset'
+import {
+  goldenDataset,
+  llmJudge,
+  structural,
+  grounding,
+  runEval,
+  toEvalResult,
+} from '@ykstormsorg/goldset'
 ```
 
----
+Every runner takes `(cases, config)` and returns a `{ runner, cases, summary }`
+result. An `.eval.ts` file composes runners and reports the combined result with
+`runEval` (or `toEvalResult`).
 
-## `goldenDataset(cases, config)`
+## goldenDataset(cases, config)
 
-Compares LLM output against canonical answers using Levenshtein distance.
-
-### Parameters
-
-```ts
-goldenDataset(
-  cases: GoldenCase[],
-  config: GoldenConfig
-): Promise<GoldenResult>
-```
-
-### Types
+Compares each LLM output against a canonical answer using normalized Levenshtein
+similarity.
 
 ```ts
+goldenDataset(cases: GoldenCase[], config: GoldenConfig): Promise<GoldenResult>
+
 interface GoldenCase {
   id: string
   input: string
@@ -31,291 +30,224 @@ interface GoldenCase {
 }
 
 interface GoldenConfig {
-  llm: (input: string) => Promise<string>
-  threshold?: number              // default: 0.8
-  normalize?: (s: string) => string  // custom normalization
-  timeout?: number                // ms, default: 30_000
-  verbose?: boolean               // print each case, default: false
+  llm: (input: string) => Promise<string> | string
+  threshold?: number                  // pass if similarity >= threshold; default 0.8
+  normalize?: (s: string) => string   // applied to expected and output before comparing
+  verbose?: boolean                   // print each case; default false
 }
 
 interface GoldenResult {
   runner: 'goldenDataset'
-  cases: GoldenCaseResult[]
-  summary: {
-    passed: number
-    failed: number
-    passRate: number
-    avgSimilarity: number
-  }
-}
-
-interface GoldenCaseResult {
-  id: string
-  passed: boolean
-  similarity: number
-  output: string
-  threshold: number
+  cases: {
+    id: string
+    passed: boolean
+    similarity: number
+    output: string
+    threshold: number
+  }[]
+  summary: { passed: number; failed: number; passRate: number; avgSimilarity: number }
 }
 ```
 
-### Example
+Throws if `threshold` is outside 0–1. Inputs longer than 20,000 characters are
+truncated before the distance is computed.
+
+## llmJudge(cases, config)
+
+Scores each LLM output against a rubric, graded by a second LLM.
 
 ```ts
-const results = await goldenDataset(
-  [
-    { id: 'faq-1', input: 'How do I cancel?', expected: 'Email cancel@example.com' },
-  ],
-  {
-    llm: myLLM,
-    threshold: 0.85,
-    verbose: true,
-  }
-)
-```
+llmJudge(cases: JudgeCase[], config: JudgeConfig): Promise<JudgeResult>
 
----
-
-## `llmJudge(cases, config)`
-
-Scores LLM outputs using a rubric evaluated by a second LLM.
-
-### Parameters
-
-```ts
-llmJudge(
-  cases: JudgeCase[],
-  config: JudgeConfig
-): Promise<JudgeResult>
-```
-
-### Types
-
-```ts
 interface JudgeCase {
   id: string
   input: string
-  expected?: string  // optional context for the judge
+  expected?: string   // optional context for the judge, not ground truth
 }
 
 interface JudgeConfig {
-  llm: (input: string) => Promise<string>
-  judge: (prompt: string) => Promise<string>  // separate judge LLM
-  rubric: string         // scoring rubric (e.g. "Score 1-5 for helpfulness...")
-  passThreshold?: number // minimum score to pass (default: 3)
-  timeout?: number       // ms per call, default: 30_000
-  verbose?: boolean      // print each case, default: false
+  llm: (input: string) => Promise<string> | string
+  judge: (prompt: string) => Promise<string> | string
+  rubric: string
+  passThreshold?: number   // minimum score to pass; default 3
+  verbose?: boolean
+  cache?: JudgeCache       // reuse verdicts; see "Caching judge verdicts"
 }
 
 interface JudgeResult {
   runner: 'llmJudge'
-  cases: JudgeCaseResult[]
-  summary: {
-    passed: number
-    failed: number
-    avgScore: number
-  }
-}
-
-interface JudgeCaseResult {
-  id: string
-  passed: boolean
-  score: number
-  reasoning?: string
-  passThreshold: number
+  cases: {
+    id: string
+    passed: boolean
+    score: number
+    output: string
+    reasoning?: string
+    passThreshold: number
+  }[]
+  summary: { passed: number; failed: number; avgScore: number }
 }
 ```
 
-### Example
-
-```ts
-const results = await llmJudge(
-  [
-    { id: 'tone-1', input: 'Hello', expected: 'Friendly greeting' },
-  ],
-  {
-    llm: myLLM,
-    judge: myJudge,
-    rubric: 'Score 1-5: was the response friendly and helpful?',
-    passThreshold: 3,
-  }
-)
-```
+The rubric, input, expected, and output are wrapped in named tags in the judge
+prompt, and the closing-tag sequence inside each value is escaped, so untrusted
+content cannot inject instructions into the judge. The judge's reply is parsed by
+`parseJudgeScore`: the `score` field must be a finite number, which is clamped to
+[0, 5] and rounded; anything else scores 0 (an inconclusive verdict fails).
 
 ### Writing good rubrics
 
-A rubric is a prompt for the judge LLM. Best practices:
+- Use a 0–5 scale and describe what each score means.
+- Be specific to your use case ("Score 5 if it cites the refund policy") rather
+  than "Score 5 if good".
+- Ask the judge to return `{"score": N, "reason": "..."}`.
 
-- **Score 1-5** is the most common scale — gives enough granularity without being tedious
-- **Describe each score point** clearly so the judge is consistent
-- **Be specific to your use case** — "Score 5 if it mentions the refund policy" is better than "Score 5 if good"
-- **Include edge cases** in the rubric description
+## grounding(cases, config)
 
-### Multi-judge rubric example
+Checks that an answer is supported by the retrieved context (RAG faithfulness).
+Invented claims lower the score.
 
 ```ts
-const rubric = `
-Score the response on four dimensions, each 1-5:
-1. Correctness: factual accuracy relative to the expected answer
-2. Completeness: covers all parts of the user's question
-3. Tone: appropriate for customer support context
-4. Conciseness: no unnecessary verbosity
+grounding(cases: GroundingCase[], config: GroundingConfig): Promise<GroundingResult>
 
-Return JSON: {"correctness": N, "completeness": N, "tone": N, "concise": N, "reasoning": "..."}
-Pass if avg score >= 3.
-`
+interface GroundingCase {
+  id: string
+  input: string
+  context: string[]   // the retrieved context the answer must stay faithful to
+}
+
+interface GroundingConfig {
+  llm: (input: string) => Promise<string> | string
+  judge: (prompt: string) => Promise<string> | string
+  passThreshold?: number   // default 3
+  verbose?: boolean
+  cache?: JudgeCache       // reuse verdicts; see "Caching judge verdicts"
+}
+
+interface GroundingResult {
+  runner: 'grounding'
+  cases: {
+    id: string
+    passed: boolean
+    score: number
+    output: string
+    reasoning?: string
+    passThreshold: number
+  }[]
+  summary: { passed: number; failed: number; avgScore: number }
+}
 ```
 
----
+## structural(cases, config)
 
-## `structural(cases, config)`
-
-Validates output shape using JSON schema, regex, substrings, and tool-call signatures.
-
-### Parameters
+Validates output shape with assertions: JSON schema, regex, substring, and
+tool-call shape.
 
 ```ts
-structural(
-  cases: StructuralCase[],
-  config: StructuralConfig
-): Promise<StructuralResult>
-```
+structural(cases: StructuralCase[], config: StructuralConfig): Promise<StructuralResult>
 
-### Types
-
-```ts
 interface StructuralCase {
   id: string
   input: string
 }
 
-type StructuralAssertion =
-  | { type: 'json-schema'; schema: object }
-  | { type: 'regex'; pattern: string; flags?: string }
+type Assertion =
+  | { type: 'json-schema'; schema: Record<string, unknown> }
+  | { type: 'regex'; pattern: string | RegExp; flags?: string }
   | { type: 'contains'; substring: string }
   | { type: 'tool-call-shape'; toolName: string; argCount?: number }
 
 interface StructuralConfig {
-  llm: (input: string) => Promise<string>
-  assertions: StructuralAssertion[]
-  timeout?: number
+  llm: (input: string) => Promise<string> | string
+  assertions: Assertion[]
   verbose?: boolean
 }
 
 interface StructuralResult {
   runner: 'structural'
-  cases: StructuralCaseResult[]
-  summary: {
-    passed: number
-    failed: number
-  }
-}
-
-interface StructuralCaseResult {
-  id: string
-  passed: boolean
-  output: string
-  failedAssertion?: {
-    type: string
-    reason: string
-  }
+  cases: {
+    id: string
+    passed: boolean
+    output: string
+    failedAssertion?: { type: string; reason: string }
+  }[]
+  summary: { passed: number; failed: number }
 }
 ```
 
-### Example
+Assertion types:
 
-```ts
-const results = await structural(
-  [
-    { id: 'tool-1', input: 'lookup order #42' },
-  ],
-  {
-    llm: myLLM,
-    assertions: [
-      { type: 'json-schema', schema: { type: 'object', properties: { orderId: { type: 'string' } } } },
-      { type: 'tool-call-shape', toolName: 'lookupOrder', argCount: 1 },
-    ],
-  }
-)
-```
+- `json-schema`: output parses as JSON. With `type: 'object'`, or with
+  `properties` or `required` and no `type`, it must be an object, every
+  property in `required` (or every key of `properties` when `required` is
+  absent) must be present and not null, and a property with a `type` must have
+  it. Any other top-level `type` is checked on its own. Nested schemas are not
+  checked.
+- `regex`: output matches the pattern. Before a pattern runs on any output it
+  is tried once, in a `node:vm` context with a 200 ms limit, on a few
+  1,000-character probe strings: runs of a letter, a digit, a space and the
+  literal characters of each group in the pattern. A pattern that does not
+  finish is rejected rather than run. This catches exponential backtracking
+  such as `(a+)+$`, `(a|aa)+$` and `(\d|\d)+$`. A pattern that is slow only in
+  proportion to the square of the input, such as `\s+$`, still runs; the
+  100,000-character cap on the tested text bounds that work, though a long
+  enough output can still take seconds. The global and sticky flags are
+  ignored.
+- `contains`: output contains the substring.
+- `tool-call-shape`: output is a JSON tool call (or array of calls) with the
+  given `toolName` and, optionally, exactly `argCount` arguments.
 
-### Assertion types
+## runEval(...runnerResults) and toEvalResult(...runnerResults)
 
-| Type | What it checks |
-|------|---------------|
-| `json-schema` | Output parses as valid JSON and matches the schema |
-| `regex` | Output matches the regex pattern |
-| `contains` | Output contains the substring |
-| `tool-call-shape` | Output is a JSON tool call matching the name + arg count |
+`toEvalResult` combines runner results into the shape the GitHub Action consumes.
+Two results from the same runner are merged (cases concatenated, summaries
+re-aggregated). Pass `{ stable: true }` as the last argument to `toEvalResult`
+to empty the volatile `timestamp`, `commit` and `branch` fields for
+deterministic output.
 
----
-
-## Shared result format
-
-All runners return a result compatible with the Goldset GitHub Action's diff engine:
+`runEval` takes runner results only, not the options object. It combines them
+the same way, prints a human summary (or the JSON line when invoked with
+`--output json`, as the Action does), and sets `process.exitCode` to 1 if any
+runner failed. It does not call `process.exit`, so output still in the pipe is
+written before the process ends.
 
 ```ts
 interface EvalResult {
   version: 1
-  timestamp: string      // ISO 8601
-  commit: string         // git SHA
-  branch: string
+  timestamp: string   // ISO 8601
+  commit: string      // from GITHUB_SHA, when set
+  branch: string      // from GITHUB_REF_NAME, when set
   runners: {
     goldenDataset?: GoldenResult
     llmJudge?: JudgeResult
     structural?: StructuralResult
+    grounding?: GroundingResult
   }
+  passed: boolean     // true only if every runner had zero failures
 }
 ```
 
-The GitHub Action writes this to `dist/eval-results.json` and compares it against the base branch's version.
+## parseJudgeScore(text)
 
----
+Exported helper used by the judge runners. Returns the trustworthy integer score
+(0–5) for a judge reply, or 0 when the reply is missing, non-numeric, or
+unparseable.
 
-## Error handling
+## Caching judge verdicts
 
-All runners throw on:
-- LLM timeout (configurable via `timeout`)
-- Invalid assertion config (immediate validation error)
-- JSON parse failure on output (structural runner marks as failed, not thrown)
-
-```ts
-try {
-  await goldenDataset(cases, { llm: myLLM, threshold: 0.85 })
-} catch (err) {
-  if (err instanceof GoldsetTimeoutError) {
-    // handle timeout
-  }
-  // re-throw unexpected errors
-  throw err
-}
-```
-
----
-
-## Running evals from the CLI
-
-```bash
-# Run a specific eval file
-npx goldset run evals/my.eval.ts
-
-# Run with verbose output
-npx goldset run evals/my.eval.ts --verbose
-
-# Run against a specific baseline commit
-npx goldset run evals/my.eval.ts --baseline abc1234
-
-# Help
-npx goldset --help
-```
-
-The CLI writes results to `dist/eval-results.json` and exits with code 0 on success, 1 on any test failure.
-
----
+`llmJudge` and `grounding` can reuse a judge's verdict for an identical
+`(runner, rubric/context, input, expected, output)`, since that is deterministic
+input to the judge. Pass a `cache` on the config (`memoryCache()`, or
+`layeredCache(...)` over any object with `get(key)` and `set(key, verdict)`, the
+`JudgeCache` type), or set `GOLDSET_JUDGE_CACHE` to enable the default cache (a
+memory layer over a file at `.goldset-cache/judge.json`; set it to a path to choose
+the directory). Only the raw verdict is cached, and only when it carries a numeric
+`score`; a reply the scorer cannot read is scored 0 for that run and asked again next
+time. Scoring and clamping run every time.
 
 ## Environment variables
 
 | Variable | What it does |
 |----------|--------------|
-| `GOLDSET_TIMEOUT` | Default timeout in ms for all LLM calls |
-| `GOLDSET_VERBOSE` | Set to `true` to enable verbose output |
-| `OPENAI_API_KEY` | Passed to your LLM function (not used directly by Goldset) |
+| `GOLDSET_JUDGE_PROVIDER` | Set by the Action to `openai`/`anthropic` so an eval can branch to a real provider; unset means `none`. |
+| `GOLDSET_JUDGE_CACHE` | Enable the judge verdict cache: `1`/`true` uses `.goldset-cache`, any other value is used as the cache directory. |
+| `GITHUB_SHA`, `GITHUB_REF_NAME` | Read by `toEvalResult` to stamp commit/branch into the result. |

@@ -1,155 +1,91 @@
-# Publishing & Deploying Goldset
+# Publishing Goldset
 
-Goldset is a TypeScript library, a GitHub Action, and a docs site. Three things to ship.
+Goldset ships two artifacts from this repo: the npm package
+`@ykstormsorg/goldset` and the GitHub Action `ykstorm/goldset`. One tag releases
+both.
 
----
+## 1. Pre-flight
 
-## 1. Publish the npm package
-
-Pre-flight:
 ```bash
-cd ~/projects/goldset
+npm ci
 npm run lint
+npm run typecheck
 npm test
 npm run build
-ls dist/
-# expect: index.js, index.mjs, index.d.ts
+ls dist/   # index.cjs, index.mjs, index.d.ts, index.d.cts, action.cjs
 ```
 
-Tag + push:
-```bash
-git tag v1.0.0
-git push --tags
-```
+Commit any rebuilt `dist/` (CI fails if it is out of sync).
 
-CI's `publish-npm` job fires, signs with provenance, publishes `@ykstorm/goldset@1.0.0` to npm.
+## 2. Publish the npm package
 
-Verify:
-```bash
-npm view @ykstorm/goldset
-# Look for "dist.signatures" array — provenance attestation
-```
-
----
-
-## 2. Publish the GitHub Action
-
-The action lives at the root of the same repo. Two extra steps after npm publish:
-
-Create a major-version tag (`v1`) that points at the latest 1.x release:
-```bash
-git tag -f v1 v1.0.0
-git push --tags --force
-```
-
-This lets users pin `uses: ykstorm/goldset@v1` and get the latest stable.
-
-List on the GitHub Marketplace:
-1. Go to https://github.com/ykstorm/goldset → Releases → Edit release
-2. Tick "Publish this Action to the GitHub Marketplace"
-3. Choose category: "Continuous integration"
-4. Set badge color + icon
-5. Save
-
----
-
-## 3. Deploy the docs + playground
-
-`docs-site/` is a Next.js app showing the README content + interactive playground (paste a prompt, paste an expected output, run a runner, see the result).
-
-Vercel:
-```bash
-cd docs-site
-vercel link
-vercel env add OPENAI_API_KEY    # for the live playground
-vercel --prod
-```
-
-Custom domain: `goldset.lakshyaraj.dev`.
-
-CI auto-deploys docs on every merge to `main` via the `publish-docs` job.
-
----
-
-## 4. Add to npm README badges
-
-Once the package is live, README badges resolve:
-- npm version → live link to npmjs.com/package/@ykstorm/goldset
-- CI status → live link to the workflow
-- Docs → live link to goldset.lakshyaraj.dev
-
----
-
-## 5. Migration from old package name
-
-If you previously published as `vercel-ai-eval`:
+Bump `version` in `package.json` and `package-lock.json`, merge that to `main`,
+then tag the merged commit and push the tag:
 
 ```bash
-# Deprecate old package (npm immutability — can't delete)
-npm deprecate vercel-ai-eval@"*" "Renamed to @ykstorm/goldset — https://github.com/ykstorm/goldset"
+git tag -a v0.3.0 -m "v0.3.0"
+git push origin v0.3.0
 ```
 
-Anyone hitting the old package gets a clear redirect message on install.
-
----
-
-## 6. Smoke test after publish
+Pushing a `v*` tag runs CI. The `publish-npm` job in `.github/workflows/ci.yml`
+waits for the `test`, `dist-check` and `dogfood` jobs to pass; it does not run
+the tests itself. It installs, builds, checks that the tag matches the
+`package.json` version, and runs `npm publish --provenance --access public`. The
+job signs in to npm with an OIDC token from GitHub Actions (npm Trusted
+Publishing), so the repo holds no npm token; see One-time npm setup below.
+Nothing checks that the tagged commit is on `main`, so tag only a commit that
+is. Verify:
 
 ```bash
-mkdir /tmp/goldset-smoke && cd /tmp/goldset-smoke
-npm init -y
-npm install @ykstorm/goldset tsx
-cat > smoke.ts <<'EOF'
-import { goldenDataset } from '@ykstorm/goldset'
-const r = await goldenDataset(
-  [{ id: 't1', input: 'hi', expected: 'hello' }],
-  { llm: async () => 'hello there', threshold: 0.5 }
-)
-console.log(JSON.stringify(r, null, 2))
-EOF
-npx tsx smoke.ts
-# Expect: passed: true, similarity around 0.5-0.6
+npm view @ykstormsorg/goldset
 ```
 
----
+### One-time npm setup
 
-## 7. Launch announcement
+A package owner does this once on npmjs.com:
 
-Once npm + docs + Action all live:
-1. LinkedIn (see linkedin-post.md Variant A)
-2. X (Variant C)
-3. Show HN: "Goldset — AI evals as code, with GitHub Action PR comments"
-4. dev.to long-form: "Three eval runners every AI app needs"
-5. r/MachineLearning (only after dev.to essay due to subreddit rules)
-6. Vercel AI SDK Discord — the "tools built on top of AI SDK" channel
+1. Open the package page for `@ykstormsorg/goldset` and go to Settings.
+2. Under Trusted Publisher, choose GitHub Actions.
+3. Set the repository to `ykstorm/goldset` and the workflow file to `ci.yml`. Use the file name only, with the extension, spelled exactly as in `.github/workflows`. Leave the environment blank.
+4. Save.
 
----
+The publish job has `id-token: write` permission, runs on Node 22 and installs npm 11.5.1 or newer, which npm requires for trusted publishing. npm matches the workflow file name exactly, so if the file is renamed, update the setting on npmjs.com or the publish fails.
 
-## 8. Versioning policy
+After the first successful publish this way, delete the `NPM_TOKEN` secret from the repository (Settings, Secrets and variables, Actions) and revoke the token on npmjs.com.
 
-Goldset follows SemVer strictly because it's published to npm with provenance:
+## 3. Release the Action
 
-- **Patch (1.0.x)** — bug fixes, no API change
-- **Minor (1.x.0)** — additive runners, additive assertion types, additive Action inputs (all backward-compat)
-- **Major (x.0.0)** — breaking changes; we maintain the previous major's branch for 6 months
+The Action lives at the repo root and is versioned by the same tags. There is no
+moving major tag such as `v1`; the docs pin the exact release tag. Do not push
+one with the current workflow: every `v*` tag starts `publish-npm`, and a tag
+such as `v1` fails its tag check. A major tag needs that job's condition limited
+to full version tags first.
 
-GitHub Action major tag (`v1`) is force-pushed on every minor/patch — that's the standard GitHub Action pattern.
+Consumers should pin the Action to a commit SHA in production (see the README),
+not a moving tag.
 
----
+To list on the GitHub Marketplace: open the release on GitHub, tick "Publish this
+Action to the GitHub Marketplace", and choose the "Continuous integration"
+category.
 
-## 9. Rollback
+## 4. Versioning
 
-npm:
+Goldset follows SemVer:
+
+- patch (`0.3.x`): fixes, no API change
+- minor (`0.x.0`): new runners, assertion types or Action inputs
+- major (`x.0.0`): breaking changes
+
+Before 1.0, a minor release such as 0.3.0 may also break the API. The changelog
+marks those changes as Breaking.
+
+## 5. Rollback
+
+npm versions are immutable; deprecate a bad one and point consumers at a good one:
+
 ```bash
-npm deprecate @ykstorm/goldset@1.0.x "Rolling back, use 1.0.y"
-# (Old version still installable; users explicitly pinning are unaffected)
+npm deprecate @ykstormsorg/goldset@0.3.0 "Use 0.2.4 until 0.3.1"
 ```
 
-GitHub Action:
-```bash
-git tag -f v1 v1.0.0-known-good
-git push --tags --force
-# users pinning @v1 immediately get the rolled-back action
-```
-
-Users pinning `@v1.0.x` are unaffected — that's why "pin major, get minor" is the recommended UX.
+For the Action there is no moving tag to move back. Tell consumers to pin the
+last good tag or its commit SHA, for example `uses: ykstorm/goldset@v0.2.4`.

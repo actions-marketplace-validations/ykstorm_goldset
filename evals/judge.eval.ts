@@ -14,11 +14,13 @@ const llm = (input: string): string =>
   /[ऀ-ॿ]/.test(input) ? 'नमस्ते, मैं मदद कर सकता हूँ' : 'Hello, I can help';
 
 // Local judge: scores 5 if the response language matches the input language.
+// Reads the tagged <input>/<output> sections of the judge prompt.
+const section = (prompt: string, name: string): string =>
+  prompt.match(new RegExp(`<${name}>\\n([\\s\\S]*?)\\n</${name}>`))?.[1] ?? '';
+
 const localJudge = (prompt: string): string => {
-  const inputLine = prompt.split('\n').find((l) => l.startsWith('Input:')) ?? '';
-  const outputLine = prompt.split('\n').find((l) => l.startsWith('Actual Output:')) ?? '';
-  const inputIsHindi = /[ऀ-ॿ]/.test(inputLine);
-  const outputIsHindi = /[ऀ-ॿ]/.test(outputLine);
+  const inputIsHindi = /[ऀ-ॿ]/.test(section(prompt, 'input'));
+  const outputIsHindi = /[ऀ-ॿ]/.test(section(prompt, 'output'));
   const score = inputIsHindi === outputIsHindi ? 5 : 1;
   return JSON.stringify({ score, reason: 'language match check' });
 };
@@ -31,12 +33,19 @@ if (provider) {
   console.error(`[judge.eval] GOLDSET_JUDGE_PROVIDER=${provider} (using local judge for CI)`);
 }
 
-const judged = await llmJudge(
-  [
-    { id: 'english', input: 'How does this work?' },
-    { id: 'hindi', input: 'यह कैसे काम करता है?' },
-  ],
-  { llm, judge: localJudge, rubric: 'Score 5 if response language matches input.', passThreshold: 3 }
-);
+async function main(): Promise<void> {
+  const judged = await llmJudge(
+    [
+      { id: 'english', input: 'How does this work?' },
+      { id: 'hindi', input: 'यह कैसे काम करता है?' },
+    ],
+    { llm, judge: localJudge, rubric: 'Score 5 if response language matches input.', passThreshold: 3 }
+  );
 
-await runEval(judged);
+  await runEval(judged);
+}
+
+main().catch((err: unknown) => {
+  console.error(err);
+  process.exitCode = 1;
+});
